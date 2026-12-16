@@ -16,6 +16,8 @@ pub struct Accepted {
 impl TcpListener {
     pub async fn bind(addr: SocketAddr) -> io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        // Actual addr, in case the port was 0
+        let addr = listener.local_addr()?;
 
         Ok(Self { listener, addr })
     }

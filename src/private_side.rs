@@ -1,25 +1,69 @@
 use std::{
+    cell::{Cell, RefCell},
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroUsize,
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
+use bytes::Bytes;
 use color_eyre::eyre::{WrapErr, eyre};
 use iroh::{
     Endpoint, EndpointAddr,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
-use tokio::{io::AsyncWriteExt, net::TcpStream, select, sync::broadcast};
+use lru::LruCache;
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpStream, UdpSocket},
+    select,
+    sync::{broadcast, mpsc},
+};
 
 use crate::{
-    ALPN,
-    port_mapping::PortMapping,
+    ALPN, transport_config,
+    port_mapping::{PortMapping, Protocol},
     proxy::{ActiveStreams, proxy, set_keepalive},
+    udp,
 };
 
 /// Max time to wait for the proxy header and the upstream connection
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Max time a UDP flow can go without packets in either direction
+/// before its upstream socket is dropped
+const UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// Bytes of client packets queued for one flow before its new packets get dropped
+const UDP_FLOW_QUEUE_BYTES: usize = 256 * 1024;
+
+/// Bytes of client packets queued across every flow on a conn, so lots of
+/// flows with slow upstreams can't add up to unbounded memory
+const UDP_TOTAL_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Charged per queued packet on top of its payload, so floods of tiny or
+/// empty packets still count against the byte caps
+const UDP_PACKET_OVERHEAD: usize = 64;
+
+/// Upstream replies go out as one QUIC datagram, which can't be bigger than
+/// the path MTU (~1.5KB), so anything that fills this couldn't be sent anyway
+const UDP_REPLY_BUF_SIZE: usize = 2048;
+
+/// Max concurrent UDP flows per conn. When full, the least recently used flow is evicted
+const MAX_UDP_FLOWS: usize = 4096;
+
+/// Each flow holds a socket, so flows can use at most this fraction of the
+/// open file limit and a flood of client ports can't take the fds TCP needs
+const UDP_FLOWS_FD_DIVISOR: u64 = 4;
+
+/// [`MAX_UDP_FLOWS`], lowered if the open file limit is too small to fit it
+fn udp_flow_cap() -> NonZeroUsize {
+    let (soft, _) = rlimit::getrlimit(rlimit::Resource::NOFILE).unwrap_or((u64::MAX, u64::MAX));
+    let cap = (soft / UDP_FLOWS_FD_DIVISOR).min(MAX_UDP_FLOWS as u64) as usize;
+    NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN)
+}
 
 pub struct PrivateConfig {
     pub public_endpoint_addr: EndpointAddr,
@@ -60,10 +104,9 @@ impl PrivateServer {
         let proxy_info = tokio::time::timeout(SETUP_TIMEOUT, read_proxy_header(recv))
             .await
             .wrap_err("Timed out reading proxy header")??;
-        let Some(mapping) = port_mappings
-            .iter()
-            .find(|mapping| mapping.source_port == proxy_info.dest_addr.port())
-        else {
+        let Some(mapping) = port_mappings.iter().find(|mapping| {
+            mapping.protocol == Protocol::Tcp && mapping.source_port == proxy_info.dest_addr.port()
+        }) else {
             return Err(eyre!("No mapping for {}", proxy_info.dest_addr.port()));
         };
 
@@ -91,19 +134,22 @@ impl PrivateServer {
         Ok(())
     }
 
-    async fn run(mut self) -> ! {
-        let mut conn = next_conn(&mut self.iroh_conn_recv).await;
+    /// Only returns once [`run_private`] is gone, which never happens outside tests
+    async fn run(mut self) {
+        let Some(mut conn) = next_conn(&mut self.iroh_conn_recv).await else { return };
         loop {
             select! {
-                new_conn = self.iroh_conn_recv.recv() => {
-                    if let Ok(new_conn) = new_conn {
-                        conn = new_conn;
-                    }
+                new_conn = self.iroh_conn_recv.recv() => match new_conn {
+                    Ok(new_conn) => conn = new_conn,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    // Ignoring this would spin, since recv keeps returning it right away
+                    Err(broadcast::error::RecvError::Closed) => return,
                 },
                 stream = conn.accept_bi() => {
                     let Ok((send, recv)) = stream else {
                         // Conn is dead, wait for a new one instead of spinning on accept_bi
-                        conn = next_conn(&mut self.iroh_conn_recv).await;
+                        let Some(new_conn) = next_conn(&mut self.iroh_conn_recv).await else { return };
+                        conn = new_conn;
                         continue;
                     };
                     tokio::task::spawn_local(Self::handle_stream(
@@ -118,28 +164,35 @@ impl PrivateServer {
     }
 }
 
-/// Waits for the next conn to the public side
-async fn next_conn(conn_recv: &mut broadcast::Receiver<Connection>) -> Connection {
+/// Waits for the next conn to the public side. `None` once [`run_private`] is gone
+async fn next_conn(conn_recv: &mut broadcast::Receiver<Connection>) -> Option<Connection> {
     loop {
         match conn_recv.recv().await {
-            Ok(conn) => return conn,
+            Ok(conn) => return Some(conn),
             // Missed an older conn, the next recv gets the latest one
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => unreachable!("conn sender is never dropped"),
+            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
 
 pub async fn private_side(config: PrivateConfig) -> color_eyre::Result<()> {
     let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(config.secret_key)
+        .secret_key(config.secret_key.clone())
+        .transport_config(transport_config())
         .bind()
         .await?;
-    endpoint.set_alpns(vec![ALPN.to_vec()]);
     endpoint.online().await;
     // Get the endpoint's address so that we can connect to it.
     let addr = endpoint.addr();
     tracing::info!("server at {addr:#?}");
+
+    run_private(endpoint, config).await
+}
+
+/// Split from [`private_side`] so tests can bring their own endpoint
+pub async fn run_private(endpoint: Endpoint, config: PrivateConfig) -> color_eyre::Result<()> {
+    endpoint.set_alpns(vec![ALPN.to_vec()]);
 
     let (conn_send, conn_recv) = broadcast::channel(1);
     let active_streams = ActiveStreams::default();
@@ -175,9 +228,217 @@ pub async fn private_side(config: PrivateConfig) -> color_eyre::Result<()> {
         conn.set_max_concurrent_bi_streams((u16::MAX >> 2).into());
 
         tracing::info!("connected to public side!");
+        if config.port_mappings.iter().any(|m| m.protocol == Protocol::Udp) {
+            tokio::task::spawn_local(handle_datagrams(conn.clone(), config.port_mappings.clone()));
+        }
         conn_send.send(conn.clone()).unwrap();
         conn.closed().await;
         tracing::info!("public side connection closed!");
+    }
+}
+
+/// `(public listener port, client addr)`, identifies one client's UDP "conn"
+type FlowKey = (u16, SocketAddr);
+
+struct Flow {
+    /// Tells this flow apart from a later one with the same key after an eviction
+    id: u64,
+    tx: mpsc::UnboundedSender<QueuedPacket>,
+    queued_bytes: Rc<Cell<usize>>,
+}
+
+/// A client packet waiting on its flow, holding its share of the queue byte caps until dropped
+struct QueuedPacket {
+    payload: Bytes,
+    charge: usize,
+    flow_bytes: Rc<Cell<usize>>,
+    total_bytes: Rc<Cell<usize>>,
+}
+
+impl Drop for QueuedPacket {
+    fn drop(&mut self) {
+        self.flow_bytes.set(self.flow_bytes.get() - self.charge);
+        self.total_bytes.set(self.total_bytes.get() - self.charge);
+    }
+}
+
+struct FlowTable {
+    /// Recency is bumped by packets in either direction
+    flows: LruCache<FlowKey, Flow>,
+    next_id: u64,
+    total_queued_bytes: Rc<Cell<usize>>,
+}
+
+impl FlowTable {
+    fn new(cap: NonZeroUsize) -> Self {
+        Self {
+            flows: LruCache::new(cap),
+            next_id: 0,
+            total_queued_bytes: Rc::default(),
+        }
+    }
+
+    /// Queues `payload` on the flow for `key`, dropping it like a real socket
+    /// would if the flow or the conn as a whole has too much queued
+    fn enqueue(&mut self, key: &FlowKey, payload: Bytes) {
+        let Some(flow) = self.flows.get(key) else { return };
+        let charge = payload.len() + UDP_PACKET_OVERHEAD;
+        let total = &self.total_queued_bytes;
+        if flow.queued_bytes.get() + charge > UDP_FLOW_QUEUE_BYTES
+            || total.get() + charge > UDP_TOTAL_QUEUE_BYTES
+        {
+            tracing::trace!("UDP queue full, dropping packet from {}", key.1);
+            return;
+        }
+
+        flow.queued_bytes.set(flow.queued_bytes.get() + charge);
+        total.set(total.get() + charge);
+        // If the flow task already exited, the packet's drop gives the bytes back
+        flow.tx
+            .send(QueuedPacket {
+                payload,
+                charge,
+                flow_bytes: flow.queued_bytes.clone(),
+                total_bytes: total.clone(),
+            })
+            .ok();
+    }
+
+    fn is_current(&self, key: &FlowKey, id: u64) -> bool {
+        self.flows.peek(key).is_some_and(|flow| flow.id == id)
+    }
+}
+
+type Flows = Rc<RefCell<FlowTable>>;
+
+/// Hands datagrams from the public side to per-client flows until `conn` dies.
+/// Each flow gets its own upstream socket so replies can be routed back to the client
+async fn handle_datagrams(conn: Connection, port_mappings: Arc<[PortMapping]>) {
+    let cap = udp_flow_cap();
+    if cap.get() < MAX_UDP_FLOWS {
+        tracing::warn!("open file limit is low, capping UDP flows at {cap}");
+    }
+    let flows: Flows = Rc::new(RefCell::new(FlowTable::new(cap)));
+
+    while let Ok(datagram) = conn.read_datagram().await {
+        let Some((port, client, payload)) = udp::decode(&datagram) else {
+            tracing::warn!("got malformed datagram from public side");
+            continue;
+        };
+        let key = (port, client);
+        let mut table = flows.borrow_mut();
+
+        if !table.flows.contains(&key) {
+            let Some(mapping) = port_mappings
+                .iter()
+                .find(|m| m.protocol == Protocol::Udp && m.source_port == port)
+            else {
+                tracing::trace!("No UDP mapping for {port}");
+                continue;
+            };
+
+            tracing::trace!("new UDP flow from {client} on {port} to {}", mapping.dest_addr);
+            let id = table.next_id;
+            table.next_id += 1;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let flow = Flow {
+                id,
+                tx,
+                queued_bytes: Rc::default(),
+            };
+            // Dropping the evicted flow's sender ends its task once its queue drains
+            if let Some((evicted, _)) = table.flows.push(key, flow) {
+                tracing::trace!("too many UDP flows, evicted least recently used from {}", evicted.1);
+            }
+            tokio::task::spawn_local(udp_flow(conn.clone(), flows.clone(), key, id, mapping.dest_addr, rx));
+        }
+
+        table.enqueue(&key, payload);
+    }
+
+    // Dropping the senders ends every flow on this conn
+    flows.borrow_mut().flows.clear();
+}
+
+async fn udp_flow(
+    conn: Connection,
+    flows: Flows,
+    key: FlowKey,
+    id: u64,
+    upstream: SocketAddr,
+    mut rx: mpsc::UnboundedReceiver<QueuedPacket>,
+) {
+    if let Err(err) = run_udp_flow(&conn, &flows, key, id, upstream, &mut rx).await {
+        tracing::trace!("UDP flow from {} to {upstream} ended with error: {err}", key.1);
+    }
+
+    // The key may have been evicted and reused by a newer flow, which isn't ours to remove
+    let mut table = flows.borrow_mut();
+    if table.is_current(&key, id) {
+        table.flows.pop(&key);
+    }
+}
+
+async fn run_udp_flow(
+    conn: &Connection,
+    flows: &Flows,
+    key: FlowKey,
+    id: u64,
+    upstream: SocketAddr,
+    rx: &mut mpsc::UnboundedReceiver<QueuedPacket>,
+) -> io::Result<()> {
+    let (port, client) = key;
+    let bind_addr: SocketAddr = if upstream.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(bind_addr).await?;
+    // Connected so only the upstream's packets come back on this socket
+    socket.connect(upstream).await?;
+
+    let mut buf = vec![0u8; UDP_REPLY_BUF_SIZE];
+    loop {
+        // Biased so a packet that arrives as the idle timer fires is still sent
+        select! {
+            biased;
+            packet = rx.recv() => {
+                let Some(packet) = packet else { return Ok(()) };
+                // Send errors (ENOBUFS, firewall EPERM, unreachable...) are usually
+                // temporary, so drop just this packet and keep the upstream 5-tuple
+                if let Err(err) = ignore_refused(socket.send(&packet.payload).await) {
+                    tracing::trace!("dropping UDP packet from {client} to {upstream}: {err}");
+                }
+            }
+            n = socket.recv(&mut buf) => {
+                match ignore_refused(n)? {
+                    // Filled the buffer, so it was probably truncated
+                    Some(n) if n == buf.len() => {
+                        tracing::trace!("dropping oversized UDP reply from {upstream}");
+                    }
+                    Some(n) => {
+                        udp::send(conn, port, client, &buf[..n]);
+                        let mut table = flows.borrow_mut();
+                        if table.is_current(&key, id) {
+                            table.flows.promote(&key);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // Recreated every iteration, so this only fires after a quiet period
+            _ = tokio::time::sleep(UDP_FLOW_IDLE_TIMEOUT) => return Ok(()),
+        }
+    }
+}
+
+/// Connected UDP sockets report ICMP port unreachable as ECONNREFUSED on the next
+/// call. Upstream is probably just restarting, so keep the flow instead of dropping it
+fn ignore_refused<T>(res: io::Result<T>) -> io::Result<Option<T>> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
