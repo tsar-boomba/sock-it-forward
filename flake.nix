@@ -20,15 +20,33 @@
       nixosModules.default = { config, lib, pkgs, ... }:
         let
           cfg = config.services.sock-it-forward;
-          bin = "${self.packages.${pkgs.system}.default}/bin/sock-it-forward";
+          bin = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/sock-it-forward";
           stateDir = "/var/lib/sock-it-forward";
+
+          # The binary wants the key as 32 raw bytes in the state dir (it writes
+          # secret.key.pub beside it), so decode the hex credential into place
+          installSecretKey = pkgs.writeShellScript "sock-it-forward-install-key" ''
+            set -eu
+            export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.xxd ]}
+            umask 077
+            key=$(tr -d '[:space:]' < "$CREDENTIALS_DIRECTORY/secret-key")
+            case "$key" in
+              *[!0-9a-fA-F]*) echo "secretKeyFile must contain only hex characters" >&2; exit 1 ;;
+            esac
+            if [ "''${#key}" -ne 64 ]; then
+              echo "secretKeyFile must be 64 hex characters (32 bytes), got ''${#key}" >&2
+              exit 1
+            fi
+            printf '%s' "$key" | xxd -r -p > ${stateDir}/secret.key.tmp
+            mv -f ${stateDir}/secret.key.tmp ${stateDir}/secret.key
+          '';
 
           args =
             if cfg.mode == "public" then
               [ "public" "--secret-key" "${stateDir}/secret.key" ]
               ++ lib.concatMap (a: [ "--addrs" a ]) cfg.public.addrs
-              ++ lib.optionals (cfg.public.privateSideKey != null)
-                  [ "--private-side-key" cfg.public.privateSideKey ]
+              ++ lib.concatMap (a: [ "--udp-addrs" a ]) cfg.public.udpAddrs
+              ++ [ "--private-side-key" cfg.public.privateSideKey ]
             else
               [ "private" "--secret-key" "${stateDir}/secret.key"
                 "--public-side-key" cfg.private.publicSideKey ]
@@ -42,17 +60,36 @@
               description = "Which side of the tunnel this machine runs.";
             };
 
+            secretKeyFile = lib.mkOption {
+              type = lib.types.nullOr (lib.types.pathWith { inStore = false; absolute = true; });
+              default = null;
+              example = "/run/secrets/sock-it-forward-secret-key";
+              description = ''
+                File with this side's secret key as 64 hex characters, e.g. a
+                sops-nix secret. Its public key is what the other side pins, so
+                setting this keeps the tunnel identity across reinstalls. When
+                null, a key is generated on first start and kept in
+                ${stateDir}/secret.key.
+              '';
+            };
+
             public = {
               addrs = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
                 default = [ ];
                 example = [ "0.0.0.0:4433" ];
-                description = "Socket addresses to listen on (public mode).";
+                description = "Socket addresses to listen on for TCP (public mode).";
+              };
+              udpAddrs = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                example = [ "0.0.0.0:53" ];
+                description = "Socket addresses to listen on for UDP (public mode).";
               };
               privateSideKey = lib.mkOption {
                 type = lib.types.nullOr lib.types.str;
                 default = null;
-                description = "Only allowed private-side public key (Base64 or hex).";
+                description = "Only allowed private-side public key (Base64 or hex). Required in public mode.";
               };
             };
 
@@ -64,8 +101,8 @@
               mappings = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
                 default = [ ];
-                example = [ "8080:127.0.0.1:80" ];
-                description = "Port mappings (private mode).";
+                example = [ "8080:127.0.0.1:80" "53:127.0.0.1:53:udp" ];
+                description = "Port mappings (private mode). Suffix with :udp for UDP.";
               };
             };
           };
@@ -73,8 +110,12 @@
           config = lib.mkIf cfg.enable {
             assertions = [
               {
-                assertion = cfg.mode != "public" || cfg.public.addrs != [ ];
-                message = "services.sock-it-forward: public mode requires at least one address in public.addrs";
+                assertion = cfg.mode != "public" || cfg.public.addrs != [ ] || cfg.public.udpAddrs != [ ];
+                message = "services.sock-it-forward: public mode requires at least one address in public.addrs or public.udpAddrs";
+              }
+              {
+                assertion = cfg.mode != "public" || cfg.public.privateSideKey != null;
+                message = "services.sock-it-forward: public mode requires public.privateSideKey";
               }
               {
                 assertion = cfg.mode != "private" || cfg.private.mappings != [ ];
@@ -92,10 +133,16 @@
                 StateDirectory = "sock-it-forward";
                 Restart = "on-failure";
                 RestartSec = 2;
+                # Every proxied TCP conn and UDP flow holds an fd
+                LimitNOFILE = 65536;
                 DynamicUser = true;
                 ProtectSystem = "strict";
                 ProtectHome = true;
                 NoNewPrivileges = true;
+              } // lib.optionalAttrs (cfg.secretKeyFile != null) {
+                # Hands the root-owned secret to the DynamicUser service
+                LoadCredential = [ "secret-key:${cfg.secretKeyFile}" ];
+                ExecStartPre = [ installSecretKey ];
               };
             };
           };
