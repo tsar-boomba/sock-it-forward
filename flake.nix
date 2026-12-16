@@ -1,21 +1,56 @@
 {
-  inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+  inputs = {
+    # nixpkgs-unstable (not nixos-unstable) so darwin builds are cached too
+    nixpkgs.url = "github:nixos/nixpkgs/nixpkgs-unstable";
+    crane.url = "github:ipetkov/crane";
+  };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, crane }:
     let
-      forAllSystems = nixpkgs.lib.genAttrs [
-        "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin"
-      ];
-    in {
-      packages = forAllSystems (system:
-        let pkgs = nixpkgs.legacyPackages.${system}; in {
-          default = pkgs.rustPlatform.buildRustPackage {
-            pname = "sock-it-forward";
-            version = "0.1.0";
-            src = self;
-            cargoLock.lockFile = ./Cargo.lock;
+      lib = nixpkgs.lib;
+
+      perSystem = system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          craneLib = crane.mkLib pkgs;
+
+          commonArgs = {
+            inherit (craneLib.crateNameFromCargoToml { cargoToml = ./Cargo.toml; }) pname version;
+            src = craneLib.cleanCargoSource ./.;
+            strictDeps = true;
+            cargoExtraArgs = "--locked";
           };
-        });
+
+          # Dependencies alone, so they stay cached until Cargo.lock changes
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+          sock-it-forward = craneLib.buildPackage (commonArgs // {
+            inherit cargoArtifacts;
+            meta = {
+              description = "Public to private TCP and UDP socket forwarding over iroh";
+              homepage = "https://github.com/tsar-boomba/sock-it-forward";
+              mainProgram = "sock-it-forward";
+            };
+          });
+        in {
+          packages = {
+            inherit sock-it-forward;
+            default = sock-it-forward;
+          };
+
+          # `nix develop`: the same rust toolchain the package builds with
+          devShells.default = craneLib.devShell {
+            inputsFrom = [ sock-it-forward ];
+            packages = [ pkgs.rust-analyzer ];
+          };
+        };
+
+      outputsBySystem = lib.genAttrs
+        [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ]
+        perSystem;
+    in {
+      packages = lib.mapAttrs (_: o: o.packages) outputsBySystem;
+      devShells = lib.mapAttrs (_: o: o.devShells) outputsBySystem;
 
       nixosModules.default = { config, lib, pkgs, ... }:
         let
