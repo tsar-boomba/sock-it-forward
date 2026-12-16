@@ -2,7 +2,7 @@
 
 Dumb public -> private TCP and UDP socket forwarding using [iroh](https://www.iroh.computer/) to securely move bytes between the two hosts.
 
-UDP packets are sent as QUIC datagrams, which can't be fragmented. Packets bigger than the tunnel's max datagram size are dropped. The tunnel starts with a 1400 byte MTU (~1360 bytes of datagram room) and path MTU discovery can raise it, so tunneled QUIC/HTTP3 handshakes fit. If the path between the two sides can't carry 1400 byte packets, it falls back to 1200 and tunneled QUIC breaks. WireGuard at its default MTU of 1420 won't fit, so lower its MTU (e.g. `MTU = 1280`). PROXY protocol isn't sent for UDP mappings.
+UDP packets are sent as QUIC datagrams, which can't be fragmented. Packets bigger than the tunnel's max datagram size are dropped. The tunnel starts with a 1400 byte MTU (~1360 bytes of datagram room) and path MTU discovery can raise it, so tunneled QUIC/HTTP3 handshakes fit. 1400 is also the minimum, so the path between the two sides must carry 1400 byte packets or the tunnel breaks, TCP included. (A lower minimum lets congestion during big transfers be mistaken for a black hole, shrinking the MTU until tunneled QUIC breaks.) WireGuard at its default MTU of 1420 won't fit, so lower its MTU (e.g. `MTU = 1280`). PROXY protocol isn't sent for UDP mappings.
 
 On a multi-homed public host, bind UDP to specific IPs rather than `0.0.0.0`/`[::]`, otherwise replies may leave from a different IP than the client sent to.
 

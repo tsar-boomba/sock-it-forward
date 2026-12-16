@@ -22,14 +22,19 @@ use crate::{
 
 const ALPN: &[u8] = b"/sock-it-forward/0";
 
-/// Starting MTU for the tunnel. The 1200 default leaves too little datagram room to
-/// carry QUIC Initials (>=1200B) plus our header, so tunneled handshakes would fail
-/// until MTU discovery caught up. Discovery still raises it on good paths
-const INITIAL_MTU: u16 = 1400;
+/// Starting and minimum MTU for the tunnel. The 1200 default leaves too little datagram
+/// room to carry QUIC Initials (>=1200B) plus our header, so tunneled handshakes would
+/// fail. Discovery still raises it on good paths.
+///
+/// It's the minimum too because black hole detection can't tell congestion from a
+/// black hole: a big tunneled download loses bursts of full size packets, which drops
+/// the MTU to the minimum for a minute and every tunneled QUIC packet with it
+const MIN_MTU: u16 = 1400;
 
 fn transport_config() -> iroh::endpoint::QuicTransportConfig {
     iroh::endpoint::QuicTransportConfig::builder()
-        .initial_mtu(INITIAL_MTU)
+        .initial_mtu(MIN_MTU)
+        .min_mtu(MIN_MTU)
         .build()
 }
 
